@@ -17,7 +17,7 @@ FFmpeg（抽出・解析・カット） × WhisperX系（単語時刻つき文�
 
 使い方:
   python pipeline.py 素材.mp4
-  python pipeline.py 素材.mp4 --highlight "9万円,献金" --pad 3
+  python pipeline.py 配信アーカイブ.mp4 --highlight "やばい,すごい" --pad 3
   python pipeline.py 楽曲.mp3 --mode music
   python pipeline.py 対談.mp4 --engine whisperx --diarize   # 要 HF トークン
 
@@ -36,26 +36,31 @@ import subprocess
 import sys
 
 # ---------------------------------------------------------------- proper nouns
-# 固有名詞の辞書補正: small モデルが国会音声で取り違えやすい頻出語を、
-# 文字起こし直後に置換する。video3 (武部農水相・献金疑惑) の実測で拾った
-# 誤りだけを入れてあり、ここに 1 行足すだけで次の素材にも効く。
-# 「献金」を拾えるようになるので --highlight の検出にも効く。
-PROPER_NOUN_DICT = {
-    "財部農林水産大臣": "武部農林水産大臣",
-    "竹部農林水災大臣": "武部農林水産大臣",
-    "農林水災大臣": "農林水産大臣",
-    "の推大臣": "武部大臣",
-    "倫理水産委員会": "農林水産委員会",
-    "一日産業": "農林水産業",
-    "農林水祭": "農林水産",
-    "徳永江理": "徳永エリ",
-    "選挙機関中": "選挙期間中",
-    "検勤": "献金",
-    "住中企業": "受注企業",
-    "受授": "受注",
-    "関流": "還流",
-    "疑枠": "疑惑",
-}
+# 固有名詞の辞書補正: 文字起こしが取り違えやすい人名・専門用語を、
+# 文字起こし直後に置換する。辞書はコードに埋め込まず外部 JSON で持つ。
+#   使い方: --dict 辞書.json で指定する。指定がなければ、このスクリプトと
+#   同じフォルダの proper_nouns.json (既定は空) を読む。
+#   形式: {"誤認識": "正しい表記", ...} の単純な対応表。
+#   自分の分野の素材で実際に起きた誤認識を実測して足していく運用が前提。
+#   サンプル: examples/proper_nouns.vtuber.json (VTuber切り抜き向け雛形)
+PROPER_NOUN_DICT = {}
+
+def load_proper_nouns(path=None):
+    """辞書 JSON を読み込む。無ければ空辞書 (補正なし) を返す。"""
+    candidates = []
+    if path:
+        candidates.append(path)
+    else:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                       "proper_nouns.json"))
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            with open(cand, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                print(f"    固有名詞辞書: {cand} ({len(data)} 件)")
+                return {str(k): str(v) for k, v in data.items()}
+    return {}
 
 def apply_proper_noun_dict(text):
     """辞書の誤り→正を長い順に置換する。"""
@@ -253,7 +258,7 @@ def split_for_srt(text, max_chars=18, max_lines=2):
     return out
 
 def stage_srt(segs, outdir, max_chars=18, max_lines=2):
-    print("[3/4] 字幕SRT生成 (18文字×2行 / 単語時刻で同期)")
+    print(f"[3/4] 字幕SRT生成 ({max_chars}文字×{max_lines}行 / 単語時刻で同期)")
     cues = []  # (start, end, text)
     for s in segs:
         words = [w for w in s.get("words", []) if w.get("start") is not None]
@@ -424,8 +429,15 @@ def main():
     ap.add_argument("--diarize", action="store_true", help="話者分離 (whisperx + HF_TOKEN)")
     ap.add_argument("--highlight", default="", help="キーワード (カンマ区切り) で区間抽出+ラフカット")
     ap.add_argument("--pad", type=float, default=3.0, help="ハイライト前後の余白秒")
+    ap.add_argument("--dict", default=None, dest="dict_path",
+                    help="固有名詞辞書 JSON のパス (既定: 同フォルダの proper_nouns.json)")
+    ap.add_argument("--chars", type=int, default=18, help="字幕1行の最大文字数 (既定 18)")
+    ap.add_argument("--lines", type=int, default=2, help="字幕の最大行数 (既定 2)")
     ap.add_argument("--skip-transcribe", action="store_true")
     args = ap.parse_args()
+
+    global PROPER_NOUN_DICT
+    PROPER_NOUN_DICT = load_proper_nouns(args.dict_path)
 
     src = os.path.abspath(args.input)
     if not os.path.exists(src):
@@ -440,7 +452,7 @@ def main():
     segs, engine = ([], None) if args.skip_transcribe else stage_transcribe(
         ff["wav"], outdir, args.engine, args.model, args.diarize)
     if segs:
-        stage_srt(segs, outdir)
+        stage_srt(segs, outdir, max_chars=args.chars, max_lines=args.lines)
     analysis, _markers = stage_librosa(ff["wav"], outdir, ff["silences"], args.mode)
     keywords = [k.strip() for k in args.highlight.split(",") if k.strip()]
     hits = stage_highlights(src, segs, outdir, keywords, args.pad) if keywords else []
